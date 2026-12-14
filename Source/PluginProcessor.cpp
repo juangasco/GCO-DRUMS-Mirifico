@@ -1,0 +1,939 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+using namespace sad;
+
+//==============================================================================
+class GCODrumsProcessor::LoaderThread : public juce::Thread
+{
+public:
+    LoaderThread (GCODrumsProcessor& o, juce::File f)
+        : juce::Thread ("GCO Drums sample loader"), owner (o), folder (std::move (f)) {}
+
+    ~LoaderThread() override { cancel(); }
+
+    void cancel()
+    {
+        shouldCancel = true;
+        stopThread (10000);
+    }
+
+    void run() override
+    {
+        auto lib = Library::load (folder, shouldCancel);
+        if (lib == nullptr || shouldCancel)
+        {
+            owner.loading = false;
+            return;
+        }
+
+        juce::String text = lib->numFiles > 0 ? lib->summary() : juce::String ("No samples loaded");
+        if (! lib->warnings.isEmpty())
+            text << "  |  " << lib->warnings[0]
+                 << (lib->warnings.size() > 1 ? " (+" + juce::String (lib->warnings.size() - 1) + " more)" : juce::String());
+
+        auto* raw = lib.get();
+        {
+            const juce::ScopedLock sl (owner.ownedLock);
+            owner.ownedLibraries.push_back (std::move (lib));
+        }
+        owner.pendingLibrary.store (raw);   // anything it replaces is freed by the timer
+
+        {
+            const juce::ScopedLock sl (owner.statusLock);
+            owner.status = text;
+        }
+        owner.loading = false;
+    }
+
+private:
+    GCODrumsProcessor& owner;
+    juce::File folder;
+    std::atomic<bool> shouldCancel { false };
+};
+
+//==============================================================================
+juce::AudioProcessor::BusesProperties GCODrumsProcessor::makeBuses()
+{
+    auto buses = BusesProperties()
+                     .withOutput ("Main", juce::AudioChannelSet::stereo(), true);
+
+    for (int c = 0; c < NumChannels; ++c)
+        buses = buses.withOutput (channelName (c), juce::AudioChannelSet::stereo(), false);
+    for (int b = 0; b < NumGroupBuses; ++b)
+        buses = buses.withOutput (groupBusName (b), juce::AudioChannelSet::stereo(), false);
+
+    return buses;
+}
+
+juce::StringArray GCODrumsProcessor::outputChoices()
+{
+    juce::StringArray choices { "Main" };
+    for (int c = 0; c < NumChannels; ++c)
+        choices.add ("Out " + juce::String (c + 2) + " " + channelName (c));
+    for (int b = 0; b < NumGroupBuses; ++b)
+        choices.add ("Out " + juce::String (NumChannels + 2 + b) + " " + groupBusName (b));
+    return choices;
+}
+
+juce::StringArray GCODrumsProcessor::outputChoicesFor (int channel)
+{
+    auto choices = outputChoices();
+    const int bus = groupBusForChannel (channel);
+    if (bus >= 0)
+        choices.set (0, "Bus");   // this channel's Kick Bus / Snare Bus
+    return choices;
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout GCODrumsProcessor::createLayout()
+{
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
+
+    auto volumeRange = juce::NormalisableRange<float> (-60.0f, 12.0f, 0.1f);
+    volumeRange.setSkewForCentre (-12.0f);
+
+    auto dbText = [] (float v, int) { return v <= -60.0f ? juce::String ("-inf") : juce::String (v, 1) + " dB"; };
+    auto panText = [] (float v, int)
+    {
+        if (std::abs (v) < 0.005f) return juce::String ("C");
+        return juce::String (juce::roundToInt (std::abs (v) * 100.0f)) + (v < 0 ? "L" : "R");
+    };
+
+    auto skewed = [] (float lo, float hi, float centre)
+    {
+        juce::NormalisableRange<float> r (lo, hi, 0.0f);
+        r.setSkewForCentre (centre);
+        return r;
+    };
+    auto linear = [] (float lo, float hi) { return juce::NormalisableRange<float> (lo, hi, 0.0f); };
+
+    using TextFn = std::function<juce::String (float, int)>;
+    TextFn hzText    = [] (float v, int) { return v >= 1000.0f ? juce::String (v / 1000.0f, 1) + " kHz" : juce::String (juce::roundToInt (v)) + " Hz"; };
+    TextFn gainText  = [] (float v, int) { return (v > 0.05f ? "+" : "") + juce::String (v, 1) + " dB"; };
+    TextFn dbPlain   = [] (float v, int) { return juce::String (v, 1) + " dB"; };
+    TextFn qText     = [] (float v, int) { return juce::String (v, 2); };
+    TextFn ratioText = [] (float v, int) { return juce::String (v, 1) + ":1"; };
+    TextFn pctText   = [] (float v, int) { return juce::String (juce::roundToInt (v)) + " %"; };
+    TextFn msText    = [] (float v, int) { return v < 10.0f ? juce::String (v, 1) + " ms" : juce::String (juce::roundToInt (v)) + " ms"; };
+
+    auto makeFloat = [] (const juce::String& pid, const juce::String& pname, juce::NormalisableRange<float> range, float def, TextFn text)
+    {
+        return std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { pid, 1 }, pname, range, def,
+                                                            juce::AudioParameterFloatAttributes().withStringFromValueFunction (text));
+    };
+
+    // EQ (4 bands) + compressor parameters for one channel or the master
+    auto addFx = [&] (juce::AudioProcessorParameterGroup& grp, const juce::String& id, const juce::String& name)
+    {
+        auto* group = &grp;
+        // EQ
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_eq_on", 1 }, name + " EQ On", false));
+        struct BandDefault { int type; float freq, q; };
+        const BandDefault defaults[] = { { LowShelf, 100.0f, 0.71f }, { Bell, 400.0f, 1.0f },
+                                         { Bell, 2500.0f, 1.0f }, { HighShelf, 8000.0f, 0.71f } };
+        juce::StringArray types;
+        for (int t = 0; t < NumBandTypes; ++t)
+            types.add (bandTypeName (t));
+
+        for (int b = 0; b < numEqBands; ++b)
+        {
+            const juce::String bid = id + "_b" + juce::String (b + 1), bname = name + " Band " + juce::String (b + 1);
+            group->addChild (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { bid + "_type", 1 }, bname + " Type", types, defaults[b].type));
+            group->addChild (makeFloat (bid + "_freq", bname + " Freq", skewed (20.0f, 20000.0f, 1000.0f), defaults[b].freq, hzText));
+            group->addChild (makeFloat (bid + "_gain", bname + " Gain", linear (-15.0f, 15.0f), 0.0f, gainText));
+            group->addChild (makeFloat (bid + "_q",    bname + " Q",    skewed (0.3f, 6.0f, 1.0f), defaults[b].q, qText));
+        }
+
+        // Compressor
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_comp_on", 1 }, name + " Comp On", false));
+        group->addChild (makeFloat (id + "_thr",    name + " Threshold", linear (-60.0f, 0.0f),           -18.0f, dbPlain));
+        group->addChild (makeFloat (id + "_ratio",  name + " Ratio",     skewed (1.0f, 20.0f, 4.0f),        4.0f,  ratioText));
+        group->addChild (makeFloat (id + "_att",    name + " Attack",    skewed (0.1f, 100.0f, 10.0f),     10.0f,  msText));
+        group->addChild (makeFloat (id + "_rel",    name + " Release",   skewed (10.0f, 1000.0f, 150.0f), 120.0f,  msText));
+        group->addChild (makeFloat (id + "_makeup", name + " Makeup",    linear (0.0f, 24.0f),              0.0f,  dbPlain));
+
+    };
+
+    for (int c = 0; c < NumChannels; ++c)
+    {
+        const juce::String id (channelId (c)), name (channelName (c));
+        auto group = std::make_unique<juce::AudioProcessorParameterGroup> (id, name, " | ");
+
+        group->addChild (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { id + "_vol", 1 }, name + " Volume", volumeRange, 0.0f,
+            juce::AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (dbText)));
+
+        group->addChild (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { id + "_pan", 1 }, name + " Pan", juce::NormalisableRange<float> (-1.0f, 1.0f, 0.01f), 0.0f,
+            juce::AudioParameterFloatAttributes().withStringFromValueFunction (panText)));
+
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_mute", 1 },  name + " Mute",  false));
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_solo", 1 },  name + " Solo",  false));
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_phase", 1 }, name + " Phase", false));
+        group->addChild (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID { id + "_out", 1 }, name + " Output", outputChoicesFor (c), 0));
+
+        addFx (*group, id, name);
+
+        // ADSR envelope for this mic
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_env_on", 1 }, name + " Env On", false));
+        group->addChild (makeFloat (id + "_env_a", name + " Attack",  skewed (0.0f, 200.0f, 20.0f),    0.0f,   msText));
+        group->addChild (makeFloat (id + "_env_d", name + " Decay",   skewed (5.0f, 5000.0f, 400.0f),  500.0f, msText));
+        group->addChild (makeFloat (id + "_env_s", name + " Sustain", linear (0.0f, 100.0f),           100.0f, pctText));
+        group->addChild (makeFloat (id + "_env_r", name + " Release", skewed (5.0f, 5000.0f, 400.0f),  3000.0f, msText));
+
+        layout.add (std::move (group));
+    }
+
+    for (int b = 0; b < NumGroupBuses; ++b)
+    {
+        const juce::String id (groupBusId (b)), name (groupBusName (b));
+        auto group = std::make_unique<juce::AudioProcessorParameterGroup> (id, name, " | ");
+        group->addChild (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { id + "_vol", 1 }, name + " Volume", volumeRange, 0.0f,
+            juce::AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (dbText)));
+        group->addChild (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { id + "_pan", 1 }, name + " Pan", juce::NormalisableRange<float> (-1.0f, 1.0f, 0.01f), 0.0f,
+            juce::AudioParameterFloatAttributes().withStringFromValueFunction (panText)));
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_mute", 1 },  name + " Mute",  false));
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_solo", 1 },  name + " Solo",  false));
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id + "_phase", 1 }, name + " Phase", false));
+        group->addChild (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID { id + "_out", 1 }, name + " Output", outputChoices(), 0));
+        addFx (*group, id, name);
+        layout.add (std::move (group));
+    }
+
+    // Kit selectors (e.g. which snare plays on 38/40)
+    for (int s = 0; s < numSelectors; ++s)
+    {
+        juce::StringArray options;
+        for (int i = 0; i < selectorNumOptions (s); ++i)
+            options.add (selectorOptionName (s, i));
+        layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { selectorId (s), 1 }, selectorName (s), options, 0));
+    }
+
+    auto masterGroup = std::make_unique<juce::AudioProcessorParameterGroup> ("master", "Master", " | ");
+    masterGroup->addChild (std::make_unique<juce::AudioParameterFloat> (
+        juce::ParameterID { "master_vol", 1 }, "Master Volume", volumeRange, 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (dbText)));
+    addFx (*masterGroup, "master", "Master");
+    layout.add (std::move (masterGroup));
+
+    return layout;
+}
+
+//==============================================================================
+void GCODrumsProcessor::bindFx (ChannelParams& p, const juce::String& id)
+{
+    p.eqOn = apvts.getRawParameterValue (id + "_eq_on");
+    for (int b = 0; b < numEqBands; ++b)
+    {
+        const juce::String bid = id + "_b" + juce::String (b + 1);
+        auto& band = p.bands[(size_t) b];
+        band.type = apvts.getRawParameterValue (bid + "_type");
+        band.freq = apvts.getRawParameterValue (bid + "_freq");
+        band.gain = apvts.getRawParameterValue (bid + "_gain");
+        band.q    = apvts.getRawParameterValue (bid + "_q");
+    }
+    p.compOn    = apvts.getRawParameterValue (id + "_comp_on");
+    p.threshold = apvts.getRawParameterValue (id + "_thr");
+    p.ratio     = apvts.getRawParameterValue (id + "_ratio");
+    p.attack    = apvts.getRawParameterValue (id + "_att");
+    p.release   = apvts.getRawParameterValue (id + "_rel");
+    p.makeup    = apvts.getRawParameterValue (id + "_makeup");
+}
+
+GCODrumsProcessor::GCODrumsProcessor()
+    : AudioProcessor (makeBuses()),
+      apvts (*this, nullptr, "STATE", createLayout())
+{
+    for (int c = 0; c < NumChannels; ++c)
+    {
+        const juce::String id (channelId (c));
+        auto& p = params[(size_t) c];
+        p.volume = apvts.getRawParameterValue (id + "_vol");
+        p.pan    = apvts.getRawParameterValue (id + "_pan");
+        p.mute   = apvts.getRawParameterValue (id + "_mute");
+        p.solo   = apvts.getRawParameterValue (id + "_solo");
+        p.phase  = apvts.getRawParameterValue (id + "_phase");
+        p.output = apvts.getRawParameterValue (id + "_out");
+
+        bindFx (p, id);
+        p.envOn      = apvts.getRawParameterValue (id + "_env_on");
+        p.envAttack  = apvts.getRawParameterValue (id + "_env_a");
+        p.envDecay   = apvts.getRawParameterValue (id + "_env_d");
+        p.envSustain = apvts.getRawParameterValue (id + "_env_s");
+        p.envRelease = apvts.getRawParameterValue (id + "_env_r");
+    }
+    masterVolume = apvts.getRawParameterValue ("master_vol");
+    for (int s = 0; s < numSelectors; ++s)
+        selectorParams[(size_t) s] = apvts.getRawParameterValue (selectorId (s));
+    bindFx (masterFxParams, "master");
+
+    for (int b = 0; b < NumGroupBuses; ++b)
+    {
+        const juce::String id (groupBusId (b));
+        auto& p = busParams[(size_t) b];
+        p.volume = apvts.getRawParameterValue (id + "_vol");
+        p.pan    = apvts.getRawParameterValue (id + "_pan");
+        p.mute   = apvts.getRawParameterValue (id + "_mute");
+        p.solo   = apvts.getRawParameterValue (id + "_solo");
+        p.phase  = apvts.getRawParameterValue (id + "_phase");
+        p.output = apvts.getRawParameterValue (id + "_out");
+        bindFx (p, id);
+    }
+
+    analyzerBuffer.assign ((size_t) analyzerFifo.getTotalSize(), 0.0f);
+
+    for (auto& a : lastRoundRobin)
+        a.fill (-1);
+
+    juce::PropertiesFile::Options opts;
+    opts.applicationName     = sad::settingsName();
+    opts.folderName          = sad::settingsName();
+    opts.filenameSuffix      = "settings";
+    opts.osxLibrarySubFolder = "Application Support";
+    globalSettings = std::make_unique<juce::PropertiesFile> (opts);
+
+    uiScale.store ((float) globalSettings->getDoubleValue ("uiScale", 0.7));
+
+    const auto saved = globalSettings->getValue ("samplesPath");
+    setSamplesFolder (saved.isNotEmpty() ? juce::File (saved) : defaultSamplesFolder());
+
+    startTimer (250);
+}
+
+GCODrumsProcessor::~GCODrumsProcessor()
+{
+    stopTimer();
+    if (loader != nullptr)
+        loader->cancel();
+    loader.reset();
+}
+
+juce::File GCODrumsProcessor::defaultSamplesFolder()
+{
+    return juce::File::getSpecialLocation (juce::File::userMusicDirectory)
+               .getChildFile (sad::settingsName()).getChildFile ("Samples");
+}
+
+//==============================================================================
+void GCODrumsProcessor::setSamplesFolder (const juce::File& folder)
+{
+    samplesFolder = folder;
+    if (globalSettings != nullptr && folder.isDirectory())
+    {
+        globalSettings->setValue ("samplesPath", folder.getFullPathName());
+        globalSettings->saveIfNeeded();
+    }
+    startLoading (folder);
+}
+
+juce::File GCODrumsProcessor::getSamplesFolder() const { return samplesFolder; }
+
+juce::String GCODrumsProcessor::getStatusText() const
+{
+    if (loading)
+        return "Loading samples...";
+    const juce::ScopedLock sl (statusLock);
+    return status;
+}
+
+void GCODrumsProcessor::startLoading (const juce::File& folder)
+{
+    if (loader != nullptr)
+        loader->cancel();
+
+    loading = true;
+    loader = std::make_unique<LoaderThread> (*this, folder);
+    loader->startThread (juce::Thread::Priority::low);
+}
+
+void GCODrumsProcessor::timerCallback()
+{
+    // Free libraries that the audio thread no longer uses.
+    const juce::SpinLock::ScopedLockType swap (swapLock);
+    const juce::ScopedLock sl (ownedLock);
+    auto* inUse = libraryInUse.load();
+    auto* pending = pendingLibrary.load();
+
+    ownedLibraries.erase (std::remove_if (ownedLibraries.begin(), ownedLibraries.end(),
+                                          [&] (const std::unique_ptr<Library>& l)
+                                          { return l.get() != inUse && l.get() != pending; }),
+                          ownedLibraries.end());
+}
+
+void GCODrumsProcessor::installPendingLibrary()
+{
+    if (pendingLibrary.load() == nullptr)
+        return;
+
+    const juce::SpinLock::ScopedTryLockType lock (swapLock);
+    if (! lock.isLocked())
+        return;   // try again next block
+
+    if (auto* lib = pendingLibrary.exchange (nullptr))
+    {
+        currentLibrary = lib;
+        libraryInUse.store (lib);
+
+        for (auto& v : voices)
+            v.stop();
+        for (auto& a : lastRoundRobin)
+            a.fill (-1);
+    }
+}
+
+//==============================================================================
+void GCODrumsProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    hostSampleRate = sampleRate;
+    for (auto& b : channelBuffers)
+        b.setSize (2, juce::jmax (samplesPerBlock, 512), false, true, false);
+
+    lastGainL.fill (0.0f);
+    lastGainR.fill (0.0f);
+
+    for (auto& fx : channelFx)
+        fx.prepare (sampleRate);
+    masterFx.prepare (sampleRate);
+    for (auto& fx : busFx)
+        fx.prepare (sampleRate);
+    for (auto& b : busBuffers)
+        b.setSize (2, juce::jmax (samplesPerBlock, 512), false, true, false);
+    lastBusGainL.fill (0.0f);
+    lastBusGainR.fill (0.0f);
+    lastMasterGain = 0.0f;
+
+    for (auto& v : voices)
+        v.stop();
+}
+
+bool GCODrumsProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    if (! layouts.inputBuses.isEmpty())
+        for (auto& in : layouts.inputBuses)
+            if (! in.isDisabled())
+                return false;
+
+    if (layouts.outputBuses.isEmpty() || layouts.outputBuses[0] != juce::AudioChannelSet::stereo())
+        return false;
+
+    for (int i = 1; i < layouts.outputBuses.size(); ++i)
+    {
+        const auto& set = layouts.outputBuses.getReference (i);
+        if (! set.isDisabled() && set != juce::AudioChannelSet::stereo())
+            return false;
+    }
+
+    return true;
+}
+
+//==============================================================================
+void GCODrumsProcessor::triggerFromUI (int note, int velocity)
+{
+    const auto scope = padFifo.write (1);
+    if (scope.blockSize1 > 0) padEvents[(size_t) scope.startIndex1] = { note, velocity };
+    if (scope.blockSize2 > 0) padEvents[(size_t) scope.startIndex2] = { note, velocity };
+}
+
+void GCODrumsProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals noDenormals;
+    const int numSamples = buffer.getNumSamples();
+    buffer.clear();
+
+    if (numSamples <= 0)
+        return;
+
+    installPendingLibrary();
+
+    // Pad hits from the UI become real MIDI, so they also reach MIDI out (GM drum channel 10).
+    {
+        const auto scope = padFifo.read (padFifo.getNumReady());
+        auto addPad = [&] (int index)
+        {
+            const auto [note, vel] = padEvents[(size_t) index];
+            midi.addEvent (juce::MidiMessage::noteOn (10, note, (juce::uint8) vel), 0);
+            midi.addEvent (juce::MidiMessage::noteOff (10, note), numSamples - 1);
+        };
+        for (int i = 0; i < scope.blockSize1; ++i) addPad (scope.startIndex1 + i);
+        for (int i = 0; i < scope.blockSize2; ++i) addPad (scope.startIndex2 + i);
+    }
+
+    for (auto& b : channelBuffers)
+    {
+        if (b.getNumSamples() < numSamples)
+            b.setSize (2, numSamples, false, false, true);
+        b.clear (0, numSamples);
+    }
+    for (auto& b : busBuffers)
+    {
+        if (b.getNumSamples() < numSamples)
+            b.setSize (2, numSamples, false, false, true);
+        b.clear (0, numSamples);
+    }
+    for (int c = 0; c < NumChannels; ++c)
+        envCache[(size_t) c] = getEnvSettings (c);
+
+    // Sample-accurate: render up to each MIDI event, then handle it.
+    // The MIDI buffer is left untouched, so everything that comes in goes out (MIDI thru).
+    int pos = 0;
+    for (const auto meta : midi)
+    {
+        const int t = juce::jlimit (0, numSamples, meta.samplePosition);
+        if (t > pos)
+        {
+            renderVoices (pos, t - pos);
+            pos = t;
+        }
+        handleMidi (meta.getMessage());
+    }
+    if (pos < numSamples)
+        renderVoices (pos, numSamples - pos);
+
+    mixToOutputs (buffer, numSamples);
+}
+
+void GCODrumsProcessor::handleMidi (const juce::MidiMessage& m)
+{
+    if (m.isNoteOn())   // any MIDI channel; velocity 0 is already a note-off
+    {
+        int art = articulationForNote (m.getNoteNumber());
+        if (const int s = selectorOf (art); s >= 0)   // e.g. the snare chosen in the selector
+            art = selectorOption (s, juce::jlimit (0, selectorNumOptions (s) - 1, (int) selectorParams[(size_t) s]->load()));
+        if (art >= 0)
+            trigger (art, m.getVelocity(), m.getNoteNumber());
+    }
+    else if (m.isNoteOff())
+    {
+        // Starts the ADSR release of the hits played by this note.
+        for (auto& v : voices)
+            if (v.isActive() && v.note == m.getNoteNumber() && v.releaseAt < 0.0)
+                v.releaseAt = v.position / v.hit->sampleRate;
+    }
+    else if (m.isAllNotesOff() || m.isAllSoundOff())
+    {
+        for (auto& v : voices)
+            if (v.isActive() && ! v.releasing)
+            {
+                v.releasing = true;
+                v.fadeStep = 1.0f / (float) juce::jmax (1.0, 0.02 * hostSampleRate);
+            }
+    }
+}
+
+void GCODrumsProcessor::trigger (int art, int velocity, int note)
+{
+    auto* lib = currentLibrary;
+    if (lib == nullptr)
+        return;
+
+    const auto& layers = lib->articulations[(size_t) art].layers;
+    const int numLayers = (int) layers.size();
+    if (numLayers == 0)
+        return;
+
+    velocity = juce::jlimit (1, 127, velocity);
+    const int layer = layerForVelocity (velocity, numLayers);
+    const auto& rrs = layers[(size_t) layer].roundRobins;
+    const int numRR = (int) rrs.size();
+
+    // Random round robin that never repeats the previous one.
+    int& last = lastRoundRobin[(size_t) art][(size_t) juce::jmin (layer, 31)];
+    int rr = 0;
+    if (numRR > 1)
+    {
+        rr = random.nextInt (last >= 0 && last < numRR ? numRR - 1 : numRR);
+        if (last >= 0 && rr >= last) ++rr;
+    }
+    last = rr;
+
+    // Smooth the steps between layers: soften the hit toward the bottom of its range.
+    const int lo = layer == 0 ? 1 : layerUpperLimit (layer - 1, numLayers) + 1;
+    const int hi = layerUpperLimit (layer, numLayers);
+    const float t = hi > lo ? (float) (velocity - lo) / (float) (hi - lo) : 1.0f;
+    const float rangeDb = layer == 0 ? 12.0f : 3.0f;
+    const float gain = juce::Decibels::decibelsToGain (-rangeDb * (1.0f - t));
+
+    // Keep at most N ringing hits per drum: fade the oldest out quickly.
+    const float stealFade = 1.0f / (float) juce::jmax (1.0, 0.005 * hostSampleRate);
+    int sameArt = 0;
+    Voice* oldestSame = nullptr;
+    for (auto& v : voices)
+        if (v.isActive() && v.articulation == art && ! v.releasing)
+        {
+            ++sameArt;
+            if (oldestSame == nullptr || v.startedAt < oldestSame->startedAt)
+                oldestSame = &v;
+        }
+    if (sameArt >= maxVoicesPerArticulation && oldestSame != nullptr)
+    {
+        oldestSame->releasing = true;
+        oldestSame->fadeStep = stealFade;
+    }
+
+    Voice* slot = nullptr;
+    for (auto& v : voices)
+        if (! v.isActive()) { slot = &v; break; }
+
+    if (slot == nullptr)
+        for (auto& v : voices)
+            if (slot == nullptr || v.startedAt < slot->startedAt)
+                slot = &v;
+
+    slot->hit = &rrs[(size_t) rr];
+    slot->position = 0.0;
+    slot->gain = gain;
+    slot->articulation = art;
+    slot->note = note;
+    slot->releaseAt = -1.0;
+    slot->startedAt = ++voiceClock;
+    slot->releasing = false;
+    slot->fade = 1.0f;
+    slot->fadeStep = 0.0f;
+
+    hitCounters[(size_t) art].fetch_add (1);
+}
+
+//==============================================================================
+static inline float sampleAt (const float* d, int len, int i) noexcept
+{
+    return (i >= 0 && i < len) ? d[i] : 0.0f;
+}
+
+static inline float hermite (const float* d, int len, double pos) noexcept
+{
+    const int i = (int) pos;
+    const float t = (float) (pos - i);
+    const float xm1 = sampleAt (d, len, i - 1), x0 = sampleAt (d, len, i),
+                x1  = sampleAt (d, len, i + 1), x2 = sampleAt (d, len, i + 2);
+    const float c1 = 0.5f * (x1 - xm1);
+    const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+    const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+}
+
+void GCODrumsProcessor::renderVoices (int start, int num)
+{
+    for (auto& v : voices)
+        if (v.isActive())
+            renderVoice (v, start, num);
+}
+
+void GCODrumsProcessor::renderVoice (Voice& v, int start, int num)
+{
+    const auto& hit = *v.hit;
+    const double inc = hit.sampleRate / hostSampleRate;
+    const bool exactRate = std::abs (inc - 1.0) < 1.0e-12;
+
+    for (int c = 0; c < NumChannels; ++c)
+    {
+        const auto* src = hit.mics[(size_t) c].get();
+        if (src == nullptr)
+            continue;
+
+        const int len = src->getNumSamples();
+        const float* s0 = src->getReadPointer (0);
+        const float* s1 = src->getNumChannels() > 1 ? src->getReadPointer (1) : s0;
+        float* outL = channelBuffers[(size_t) c].getWritePointer (0, start);
+        float* outR = channelBuffers[(size_t) c].getWritePointer (1, start);
+
+        double p = v.position;
+        float fade = v.fade;
+
+        // ADSR: evaluated every 16 samples and interpolated in between.
+        const auto& env = envCache[(size_t) c];
+        const double t0 = v.position / hit.sampleRate, dt = inc / hit.sampleRate;
+        float envA = 1.0f, envB = 1.0f;
+
+        for (int i = 0; i < num; ++i)
+        {
+            if (p >= len)
+                break;
+
+            float envGain = 1.0f;
+            if (env.on)
+            {
+                const int k = i & 15;
+                if (k == 0)
+                {
+                    envA = env.at (t0 + i * dt, v.releaseAt);
+                    envB = env.at (t0 + juce::jmin (i + 16, num) * dt, v.releaseAt);
+                }
+                envGain = envA + (envB - envA) * (float) k / 16.0f;
+            }
+
+            const float g = v.gain * fade * envGain;
+            if (exactRate)
+            {
+                const int idx = (int) p;
+                outL[i] += s0[idx] * g;
+                outR[i] += s1[idx] * g;
+            }
+            else
+            {
+                const float a = hermite (s0, len, p);
+                outL[i] += a * g;
+                outR[i] += (s1 == s0 ? a : hermite (s1, len, p)) * g;
+            }
+
+            p += inc;
+            if (v.releasing)
+            {
+                fade -= v.fadeStep;
+                if (fade <= 0.0f)
+                    break;
+            }
+        }
+    }
+
+    v.position += inc * num;
+    if (v.releasing)
+    {
+        v.fade -= v.fadeStep * (float) num;
+        if (v.fade <= 0.0f)
+            v.stop();
+    }
+    if (v.position >= hit.length)
+        v.stop();
+}
+
+//==============================================================================
+void GCODrumsProcessor::routeTo (juce::AudioBuffer<float>& buffer, int outputIndex, const juce::AudioBuffer<float>& src, int numSamples)
+{
+    // Main, or a direct output (falls back to Main if that output is not enabled in the host).
+    int bus = outputIndex;
+    if (bus <= 0 || bus >= getBusCount (false) || ! getBus (false, bus)->isEnabled())
+        bus = 0;
+
+    auto dest = getBusBuffer (buffer, false, bus);
+    if (dest.getNumChannels() == 0)
+        return;
+
+    dest.addFrom (0, 0, src, 0, 0, numSamples);
+    dest.addFrom (juce::jmin (1, dest.getNumChannels() - 1), 0, src, 1, 0, numSamples);
+}
+
+void GCODrumsProcessor::applyStripGain (juce::AudioBuffer<float>& b, int numSamples, const ChannelParams& p,
+                                        bool audible, float& lastL, float& lastR)
+{
+    const float volDb = p.volume->load();
+    float g = (! audible || p.mute->load() > 0.5f || volDb <= -60.0f) ? 0.0f : juce::Decibels::decibelsToGain (volDb);
+    if (p.phase->load() > 0.5f)
+        g = -g;
+
+    // Balance-style pan: centre leaves both sides at unity.
+    const float pan = p.pan->load();
+    const float gL = g * (pan > 0.0f ? 1.0f - pan : 1.0f);
+    const float gR = g * (pan < 0.0f ? 1.0f + pan : 1.0f);
+
+    b.applyGainRamp (0, 0, numSamples, lastL, gL);
+    b.applyGainRamp (1, 0, numSamples, lastR, gR);
+    lastL = gL;
+    lastR = gR;
+}
+
+void GCODrumsProcessor::mixToOutputs (juce::AudioBuffer<float>& buffer, int numSamples)
+{
+    // Solo: a soloed channel or bus is heard; soloing a bus also lets its channels through,
+    // and soloing a channel also lets its bus through.
+    std::array<bool, NumGroupBuses> busSolo {}, memberSolo {};
+    bool anySolo = false;
+    for (int c = 0; c < NumChannels; ++c)
+        if (params[(size_t) c].solo->load() > 0.5f)
+        {
+            anySolo = true;
+            if (const int gb = groupBusForChannel (c); gb >= 0)
+                memberSolo[(size_t) gb] = true;
+        }
+    for (int b = 0; b < NumGroupBuses; ++b)
+        if (busParams[(size_t) b].solo->load() > 0.5f)
+            anySolo = busSolo[(size_t) b] = true;
+
+    auto processFx = [&] (sad::ChannelFx& fx, int target, juce::AudioBuffer<float>& b)
+    {
+        const auto s = getFxSettings (target);
+        if (s.eqOn || s.compOn)
+        {
+            const float gr = fx.process (b, numSamples, s);
+            auto& grm = gainReduction[(size_t) target];
+            if (gr > grm.load())
+                grm.store (gr);
+        }
+        if (analyzerTarget.load() == target)
+            pushAnalyzer (b, numSamples);
+    };
+
+    auto meterPeak = [&] (const juce::AudioBuffer<float>& b, std::atomic<float>& meter)
+    {
+        const float peak = juce::jmax (b.getMagnitude (0, 0, numSamples), b.getMagnitude (1, 0, numSamples));
+        if (peak > meter.load())
+            meter.store (peak);
+    };
+
+    for (int c = 0; c < NumChannels; ++c)
+    {
+        const auto& p = params[(size_t) c];
+        auto& cb = channelBuffers[(size_t) c];
+        const int gb = groupBusForChannel (c);
+
+        processFx (channelFx[(size_t) c], c, cb);   // inserts are pre-fader
+
+        const bool audible = ! anySolo || p.solo->load() > 0.5f || (gb >= 0 && busSolo[(size_t) gb]);
+        applyStripGain (cb, numSamples, p, audible, lastGainL[(size_t) c], lastGainR[(size_t) c]);
+        meterPeak (cb, channelMeters[(size_t) c]);
+
+        const int out = (int) p.output->load();
+        if (out == 0 && gb >= 0)
+        {
+            auto& bb = busBuffers[(size_t) gb];
+            bb.addFrom (0, 0, cb, 0, 0, numSamples);
+            bb.addFrom (1, 0, cb, 1, 0, numSamples);
+        }
+        else
+        {
+            routeTo (buffer, out, cb, numSamples);
+        }
+    }
+
+    for (int b = 0; b < NumGroupBuses; ++b)
+    {
+        const auto& p = busParams[(size_t) b];
+        auto& bb = busBuffers[(size_t) b];
+
+        processFx (busFx[(size_t) b], busFxIndex (b), bb);
+
+        const bool audible = ! anySolo || busSolo[(size_t) b] || memberSolo[(size_t) b];
+        applyStripGain (bb, numSamples, p, audible, lastBusGainL[(size_t) b], lastBusGainR[(size_t) b]);
+        meterPeak (bb, busMeters[(size_t) b]);
+        routeTo (buffer, (int) p.output->load(), bb, numSamples);
+    }
+
+    auto main = getBusBuffer (buffer, false, 0);
+
+    // Master inserts (before the master fader).
+    const auto mfx = getFxSettings (masterFxIndex);
+    if ((mfx.eqOn || mfx.compOn) && main.getNumChannels() >= 2)
+    {
+        const float gr = masterFx.process (main, numSamples, mfx);
+        auto& grm = gainReduction[(size_t) masterFxIndex];
+        if (gr > grm.load())
+            grm.store (gr);
+    }
+    if (analyzerTarget.load() == masterFxIndex && main.getNumChannels() >= 2)
+        pushAnalyzer (main, numSamples);
+    const float mv = masterVolume->load();
+    const float mg = mv <= -60.0f ? 0.0f : juce::Decibels::decibelsToGain (mv);
+    main.applyGainRamp (0, numSamples, lastMasterGain, mg);
+    lastMasterGain = mg;
+
+    const float mpeak = main.getNumChannels() > 0 ? main.getMagnitude (0, numSamples) : 0.0f;
+    if (mpeak > masterMeter.load())
+        masterMeter.store (mpeak);
+}
+
+sad::EnvSettings GCODrumsProcessor::getEnvSettings (int ch) const
+{
+    const auto& p = params[(size_t) ch];
+    sad::EnvSettings e;
+    e.on        = p.envOn->load() > 0.5f;
+    e.attackMs  = p.envAttack->load();
+    e.decayMs   = p.envDecay->load();
+    e.sustain   = p.envSustain->load() * 0.01f;
+    e.releaseMs = p.envRelease->load();
+    return e;
+}
+
+void GCODrumsProcessor::pushAnalyzer (const juce::AudioBuffer<float>& b, int numSamples)
+{
+    const auto scope = analyzerFifo.write (juce::jmin (numSamples, analyzerFifo.getFreeSpace()));
+    const float* l = b.getReadPointer (0);
+    const float* r = b.getReadPointer (b.getNumChannels() > 1 ? 1 : 0);
+    for (int i = 0; i < scope.blockSize1; ++i) analyzerBuffer[(size_t) (scope.startIndex1 + i)] = 0.5f * (l[i] + r[i]);
+    for (int i = 0; i < scope.blockSize2; ++i)
+    {
+        const int j = scope.blockSize1 + i;
+        analyzerBuffer[(size_t) (scope.startIndex2 + i)] = 0.5f * (l[j] + r[j]);
+    }
+}
+
+int GCODrumsProcessor::readAnalyzer (float* dest, int maxSamples)
+{
+    const auto scope = analyzerFifo.read (juce::jmin (maxSamples, analyzerFifo.getNumReady()));
+    for (int i = 0; i < scope.blockSize1; ++i) dest[i] = analyzerBuffer[(size_t) (scope.startIndex1 + i)];
+    for (int i = 0; i < scope.blockSize2; ++i) dest[scope.blockSize1 + i] = analyzerBuffer[(size_t) (scope.startIndex2 + i)];
+    return scope.blockSize1 + scope.blockSize2;
+}
+
+void GCODrumsProcessor::setAnalyzerTarget (int target)
+{
+    analyzerTarget.store (target);
+    analyzerFifo.reset();
+}
+
+sad::FxSettings GCODrumsProcessor::getFxSettings (int ch) const
+{
+    const auto& p = ch == masterFxIndex ? masterFxParams
+                  : ch > masterFxIndex ? busParams[(size_t) (ch - masterFxIndex - 1)]
+                                       : params[(size_t) ch];
+    sad::FxSettings s;
+    s.eqOn      = p.eqOn->load() > 0.5f;
+    for (int b = 0; b < numEqBands; ++b)
+    {
+        const auto& src = p.bands[(size_t) b];
+        auto& dst = s.bands[(size_t) b];
+        dst.type = juce::jlimit (0, NumBandTypes - 1, (int) src.type->load());
+        dst.freq = src.freq->load();
+        dst.gain = src.gain->load();
+        dst.q    = src.q->load();
+    }
+    s.compOn    = p.compOn->load() > 0.5f;
+    s.threshold = p.threshold->load();
+    s.ratio     = p.ratio->load();
+    s.attackMs  = p.attack->load();
+    s.releaseMs = p.release->load();
+    s.makeup    = p.makeup->load();
+    return s;
+}
+
+//==============================================================================
+void GCODrumsProcessor::getStateInformation (juce::MemoryBlock& dest)
+{
+    auto state = apvts.copyState();
+    state.setProperty ("samplesPath", samplesFolder.getFullPathName(), nullptr);
+    state.setProperty ("uiScale", (double) uiScale.load(), nullptr);
+    if (globalSettings != nullptr)
+        globalSettings->setValue ("uiScale", (double) uiScale.load());
+    if (auto xml = state.createXml())
+        copyXmlToBinary (*xml, dest);
+}
+
+void GCODrumsProcessor::setStateInformation (const void* data, int size)
+{
+    if (auto xml = getXmlFromBinary (data, size))
+    {
+        auto state = juce::ValueTree::fromXml (*xml);
+        if (! state.isValid() || ! state.hasType (apvts.state.getType()))
+            return;
+
+        const juce::String path = state.getProperty ("samplesPath").toString();
+        if (state.hasProperty ("uiScale"))
+            uiScale.store ((float) (double) state.getProperty ("uiScale"));
+        apvts.replaceState (state);
+
+        if (path.isNotEmpty() && juce::File (path).isDirectory() && juce::File (path) != samplesFolder)
+            setSamplesFolder (juce::File (path));
+    }
+}
+
+juce::AudioProcessorEditor* GCODrumsProcessor::createEditor()
+{
+    return new GCODrumsEditor (*this);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new GCODrumsProcessor();
+}
