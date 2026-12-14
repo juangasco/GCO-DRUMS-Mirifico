@@ -1,6 +1,6 @@
 # GCO Drums - Mirifico
 
-A multi-mic drum sampler (VST3, AU, CLAP and Standalone) by GCO Studios, built with the same engine as [GCO Drums - Studio A](https://github.com/juangasco/StudioA-Drums).
+A multi-mic drum sampler (VST3, AU, CLAP and Standalone) by GCO Studios, recorded at **Mirifico Estudio, La Plata, Argentina**. Built with the same engine as [GCO Drums - Studio A](https://github.com/juangasco/StudioA-Drums).
 
 ## The kit and the mics
 

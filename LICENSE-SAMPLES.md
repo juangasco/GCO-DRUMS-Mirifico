@@ -1,6 +1,6 @@
 # Samples license
 
-The drum samples of GCO Drums - Mirifico (the files in `GCO Drums-Mirifico-Samples.zip`) were recorded by Juan Manuel Gasco (GCO Studios).
+The drum samples of GCO Drums - Mirifico (the files in `GCO Drums-Mirifico-Samples.zip`) were recorded by Juan Manuel Gasco (GCO Studios) at Mirifico Estudio, La Plata, Argentina.
 
 You are free to use them in your music, productions and other projects, including commercial ones, without paying anything.
 
