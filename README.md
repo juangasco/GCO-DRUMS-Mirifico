@@ -7,8 +7,8 @@ A multi-mic drum sampler (VST3, AU, CLAP and Standalone) by GCO Studios, built w
 | Drum | In the plugin |
 |---|---|
 | Kick | Kick (GM 35/36) |
-| Snare: Brass | Snare (GM 38/40), chosen with the **Snare** selector |
-| Snare: Supraphonic Low | Snare (GM 38/40), chosen with the **Snare** selector |
+| Snare: Brass | Snare (GM 38/40, snares on) and Snare Off (GM 37, snares off), chosen with the **Snare** selector |
+| Snare: Supraphonic Low | Snare (GM 38/40, snares on) and Snare Off (GM 37, snares off), chosen with the **Snare** selector |
 | Tom 1 | Tom 1 (GM 48/50) |
 | Tom 2 | Tom 2 (GM 45/47) |
 | Tom 3 (floor) | Tom 3 (GM 41/43) |
@@ -17,8 +17,8 @@ A multi-mic drum sampler (VST3, AU, CLAP and Standalone) by GCO Studios, built w
 
 ## What it does
 
-- **GM note map**: 35/36 kick, 38/40 snare, 50/48 tom 1, 47/45 tom 2, 43/41 tom 3. Any MIDI channel is accepted.
-- **Snare selector**: two snares were recorded (Brass and Supraphonic Low). Choose which one plays on 38/40 with the **Snare** menu at the top of the window.
+- **GM note map**: 35/36 kick, 38/40 snare (snares on), 37 snare with the snares off, 50/48 tom 1, 47/45 tom 2, 43/41 tom 3. Any MIDI channel is accepted.
+- **Snare selector**: two snares were recorded (Brass and Supraphonic Low). Both were recorded with the snares on and off. Choose which snare plays (on 38/40 and on 37) with the **Snare** menu under the snare pad.
 - **Velocity layers and round robins**: every hit is chosen at random from the takes of its layer, never repeating the previous one. Within a layer the level is shaded slightly so the steps between layers are smooth.
 - **Mixer**: one channel per close mic (Kick In, Kick Out, Kick Sub, Snare Top, Snare Bot, Tom 1-3) plus five **shared** channels (OH Mono, OH, Room Mono, Room Far, Corridor) that every drum feeds. Each channel has volume, pan, mute, solo and polarity.
 - **EQ and compressor on every channel**: press **FX** on a channel to open its panel over the kit photo. The EQ has 4 bands, each one switchable between high pass, low shelf, bell, high shelf and low pass, with a response curve. The compressor has threshold, ratio, attack, release, makeup and a gain-reduction meter. Both are inserts before the channel fader, so they also affect the separate outputs. The master has its own EQ / COMP too.
@@ -49,8 +49,8 @@ The plugin scans the folder and its subfolders for files named `PREFIX_MIC_V<lay
 | Prefix | Drum |
 |---|---|
 | `KIK` | Kick |
-| `SNRB` | Snare, Brass |
-| `SNRS` | Snare, Supraphonic Low |
+| `SNRB` / `SNRBO` | Snare, Brass (snares on / off) |
+| `SNRS` / `SNRSO` | Snare, Supraphonic Low (snares on / off) |
 | `TOM1`...`TOM3` | Toms, high to low |
 
 Mic tokens: `KICK_IN`, `KICK_OUT`, `KICK_SUB`, `SN_TOP`, `SN_BOT`, `TOM_1`...`TOM_3`, `OH_MONO`, `OH`, `ROOM_MONO`, `ROOM_FAR`, `CORRIDOR`. New takes or layers are picked up automatically as long as they follow this naming.
