@@ -1,12 +1,11 @@
-# GCO Drums - Mirifico v1.3.3
+# GCO Drums - Mirifico v1.3.4
 
 A multi-mic drum sampler (VST3, AU, CLAP and Standalone) by GCO Studios, recorded at Mirifico Estudio, La Plata, Argentina. Built with the same engine as [GCO Drums - Studio A](https://github.com/juangasco/StudioA-Drums).
 
-Download it from the [Releases](../../releases) page: see [Installing](#installing).
+Download it from the [Releases](../../releases) page: see [Installing](#installing). En español: [LEEME.md](LEEME.md).
 
-## New in 1.3.3
-- **Sends**: a SEND button on each close mic sets how loud that drum plays on each overhead and room mic (-inf to +6 dB).
-- **New channel strip layout**: name, EDIT, FX, SEND, pan, solo / mute / polarity, fader, and the output selector under the fader.
+## New in 1.3.4
+- The master strip's note ("Main out only...") now sits under the FX button instead of behind it.
 
 ## The kit and the mics
 
@@ -140,6 +139,7 @@ Mic tokens: `KICK_IN`, `KICK_OUT`, `KICK_SUB`, `SN_TOP`, `SN_BOT`, `TOM_1`...`TO
 
 ## Version history
 
+- **1.3.4**: the master strip's note now sits under the FX button.
 - **1.3.3**: **SEND** on each close mic (the drum's level on each overhead and room mic). New channel strip layout: name, EDIT, FX, SEND, pan, solo / mute / polarity, fader, output.
 - **1.3.2**: empty sample slots are skipped, so no hit goes silent.
 - **1.3.1**: the overheads and rooms follow each drum's tune. Envelope links: Link kick mics, Link snare mics and Link OH & rooms.
