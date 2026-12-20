@@ -151,7 +151,7 @@ The samples are free to use in your music and productions, including commercial 
 
 ## Building
 
-Every push builds the plugin for macOS (VST3, AU, CLAP, Standalone; universal binary), Windows (VST3, CLAP, Standalone) and Linux (VST3, CLAP, Standalone; x86-64) with GitHub Actions, together with the installers and the zips. Download them from the run's **Artifacts**. Publishing a GitHub release builds the installers too, with the samples zips attached to that release inside them (upload both samples zips before publishing), and attaches everything to the release. The installer settings are in [`installer/config.env`](installer/config.env).
+Every push builds the plugin for macOS (VST3, AU, CLAP, Standalone; universal binary), Windows (VST3, CLAP, Standalone) and Linux (VST3, CLAP, Standalone; x86-64) with GitHub Actions, together with the installers and the zips. Download them from the run's **Artifacts**. Publishing a GitHub release builds the installers too, with the samples zips of the release named by `SAMPLES_TAG` in `installer/config.env` inside them (upload both samples zips to that release first), and attaches everything to the release. The installer settings are in [`installer/config.env`](installer/config.env).
 
 To build locally you need CMake 3.22+ and Xcode (macOS), Visual Studio 2022 (Windows) or GCC/Clang (Linux). On Linux, install the development packages first (Debian/Ubuntu):
 
